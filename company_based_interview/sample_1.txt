@@ -1,0 +1,1 @@
+I would use YOLO for real-time defect detection on the edge device. After training, I would apply int8 quantization and validate with precision, recall and mAP at point five, to make sure the accuracy does not drop. The latency budget is thirty milliseconds, so I would also test TensorRT on the device.

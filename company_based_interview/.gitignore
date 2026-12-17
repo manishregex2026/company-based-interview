@@ -1,0 +1,6 @@
+.env
+.venv/
+data/uploads/
+audio_answers/
+logs/
+__pycache__/

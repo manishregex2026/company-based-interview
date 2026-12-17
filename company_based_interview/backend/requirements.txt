@@ -1,0 +1,13 @@
+fastapi 
+uvicorn[standard] 
+sqlalchemy 
+psycopg[binary] 
+pydantic-settings 
+pytest
+python-multipart
+pymupdf
+openai
+httpx
+websockets
+gTTS
+miniaudio

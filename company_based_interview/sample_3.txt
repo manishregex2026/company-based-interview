@@ -1,0 +1,1 @@
+For retrieval I would split the manuals into chunks, create embeddings and store them in a FAISS index. A cross-encoder re-ranker would then sort the top twenty chunks, and I would measure recall at k and MRR to evaluate the retrieval step.

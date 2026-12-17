@@ -1,0 +1,7 @@
+.toolbar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; margin-bottom: 1rem; }
+.toolbar > div { min-width: 180px; }
+.kpis { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: .75rem 1rem; min-width: 120px; }
+.kpi b { display: block; font-size: 1.4rem; } .kpi span { font-size: .78rem; color: var(--muted); }
+.q-text { max-width: 560px; }
+.clickable { cursor: pointer; } .clickable:hover { background: var(--surface-2); }

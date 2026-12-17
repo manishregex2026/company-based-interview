@@ -1,0 +1,44 @@
+// Candidate report rendering, shared by the candidate screen and the HR page.
+import { h } from "../lib/dom.js";
+import { fmtDate, scoreTone } from "../lib/format.js";
+import { recBadge, scoreBadge } from "../lib/ui.js";
+
+const list = (items, cls) =>
+  items && items.length ? h("ul", { class: cls }, items.map((x) => h("li", {}, x))) : h("p", { class: "muted small" }, "None.");
+
+export function renderReport(r, { heading = "Interview report", actions = [] } = {}) {
+  const tone = scoreTone(r.overall_score);
+  const duration = r.started_at && r.ended_at ? Math.max(1, Math.round((new Date(r.ended_at) - new Date(r.started_at)) / 60000)) : null;
+  return h("div", { class: "report" },
+    h("div", { class: "card" },
+      h("div", { class: "report-head" },
+        h("div", { class: "ring " + tone, style: { "--p": Math.round(r.overall_percent) } },
+          h("div", {}, h("div", {}, h("b", {}, Number(r.overall_score).toFixed(1)), h("span", {}, "out of 10")))),
+        h("div", { class: "stack" },
+          h("h1", {}, heading),
+          h("div", { class: "row" }, recBadge(r.recommendation), h("span", { class: "muted small" }, r.ended_at ? fmtDate(r.ended_at) : "")),
+          h("div", { class: "stats" },
+            stat(r.questions_asked + "/" + r.questions_planned, "Questions asked"),
+            stat(r.answered, "Answered"),
+            stat(r.skipped, "Skipped"),
+            duration ? stat(duration + " min", "Duration") : null))),
+      actions.length ? h("div", { class: "row no-print", style: { marginTop: "1rem" } }, actions) : null),
+    h("div", { class: "two-col" },
+      h("div", { class: "card" }, h("h2", {}, "Strengths"), list(r.strengths, "list-good")),
+      h("div", { class: "card" }, h("h2", {}, "Areas to improve"), list(r.weaknesses, "list-bad"))),
+    h("div", { class: "card" },
+      h("h2", {}, "Question by question"),
+      r.questions.map((q) =>
+        h("div", { class: "qcard" },
+          h("header", {},
+            h("div", {}, h("b", {}, `Q${q.number}. `), q.question, q.had_followup ? h("span", { class: "badge", style: { marginLeft: ".5rem" } }, (q.followup_numbers || []).length ? `follow-up asked (${q.followup_numbers.map((n) => "Q" + n).join(", ")})` : "follow-up asked") : null),
+            q.answered ? scoreBadge(q.score) : h("span", { class: "badge" }, "skipped")),
+          q.answered
+            ? h("div", { class: "pts" },
+                h("div", {}, h("h4", {}, "Covered"), list(q.covered_points, "list-good")),
+                h("div", {}, h("h4", {}, "Missing"), list(q.missing_points, "list-bad")))
+            : null,
+          q.reason ? h("p", { class: "muted small", style: { marginTop: ".5rem" } }, q.reason) : null))));
+}
+
+const stat = (value, label) => h("div", { class: "stat" }, h("b", {}, String(value)), h("span", {}, label));

@@ -1,0 +1,288 @@
+import base64
+import io
+import wave
+import logging
+import os
+import ssl
+import time
+
+import httpx
+from openai import Timeout
+import truststore
+
+from backend.core.config import Settings
+from backend.services.llm_service import _client
+
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+# Use the operating system certificate store so missing intermediate certificates are resolved.
+_SSL_CONTEXT = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+MAX_AUDIO_BYTES = Settings().MAX_AUDIO_MB * 1024 * 1024  # limit comes from .env (MAX_AUDIO_MB)
+MAX_TTS_CHARS = 2500
+TTS_ATTEMPTS = 3  # tries per question audio (network errors, 429 and 5xx are retried)
+ALLOWED_AUDIO_TYPES = {
+    "audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg",
+    "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a", "video/webm",
+}
+
+
+log = logging.getLogger(__name__)
+
+
+class VoiceError(RuntimeError):
+    """Raised when speech-to-text or text-to-speech fails."""
+
+
+def _setting(name: str, default: str = "") -> str:
+    value = getattr(Settings(), name, "") or os.environ.get(name, "")
+    return value or default
+
+
+def _speaker_for(model: str) -> str:
+    """The speaker from .env, or a valid default for the model (speakers are not shared between models)."""
+    chosen = _setting("SARVAM_TTS_SPEAKER")
+    if chosen:
+        return chosen
+    return "simran_en_customer" if "v4" in model else "shubh"
+
+
+_STOP = {
+    "would", "could", "should", "about", "which", "their", "there", "these", "those", "where", "while", "using", "explain",
+    "describe", "difficult", "between", "because", "whether", "design", "approach", "example", "candidate", "request", "system",
+}
+_END_JUNK = ("thank you for watching", "thanks for watching", "thank you very much", "thank you", "thanks", "bye")
+
+
+def build_stt_hint(role: str, question: str, limit: int = 14) -> str:
+    """A short word list for Whisper: the role and the technical words of the question (never the whole sentence)."""
+    import re
+
+    words, seen = [], set()
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9+#./-]{3,}", question or ""):
+        key = w.lower()
+        if key in seen or key in _STOP:
+            continue
+        seen.add(key)
+        words.append(w.rstrip(".,/-"))
+        if len(words) >= limit:
+            break
+    parts = [f"Technical job interview for {role}." if role else "Technical job interview."]
+    if words:
+        parts.append("Terms: " + ", ".join(words) + ".")
+    return " ".join(parts)[:400]
+
+
+def _clean_transcript(text: str, hint: str = "") -> str:
+    """Removes typical Whisper inventions: the hint echoed back, a looped sentence and a made-up closing 'Thank you.'"""
+    import re
+
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if hint and (text in hint or text.startswith("Technical job interview") or text.startswith("Terms:")):
+        return ""
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    out, i = [], 0
+    while i < len(parts):
+        j = i
+        while j + 1 < len(parts) and parts[j + 1].strip().lower() == parts[i].strip().lower():
+            j += 1
+        count = j - i + 1
+        out.extend([parts[i]] if count >= 4 else parts[i:j + 1])  # the same sentence 4+ times in a row is a loop, keep one copy
+        i = j + 1
+    text = " ".join(out).strip()
+    words = text.split()
+    low = text.lower().rstrip(" .!?")
+    if len(words) > 12:
+        for junk in _END_JUNK:
+            if low.endswith(" " + junk):
+                text = text[: len(text.rstrip(" .!?")) - len(junk)].rstrip(" ,.") + "."
+                break
+    return text
+
+
+def transcribe_audio(audio: bytes, filename: str = "answer.webm", content_type: str = "audio/webm", hint: str = "") -> str:
+    """Convert recorded audio to text. Returns an empty string for silence."""
+    if not audio:
+        raise VoiceError("Audio is empty.")
+    if len(audio) > MAX_AUDIO_BYTES:
+        raise VoiceError(f"Audio is too large (limit {Settings().MAX_AUDIO_MB} MB).")
+    base_type = (content_type or "").split(";")[0].strip().lower()
+    if base_type and base_type not in ALLOWED_AUDIO_TYPES:
+        raise VoiceError(f"Unsupported audio type: {base_type}")
+
+    provider = _setting("STT_PROVIDER", "openai").strip().lower()
+    providers = [provider]
+    if provider != "openai" and Settings().OPENAI_API_KEY:
+        providers.append("openai")  # fallback when the cheaper provider is unreachable
+    last_error: Exception | None = None
+    for name in providers:
+        model = (
+            _setting("GROQ_STT_MODEL", "whisper-large-v3-turbo") if name == "groq"
+            else _setting("OPENAI_STT_MODEL", "gpt-4o-mini-transcribe")
+        )
+        try:
+            extra = {"prompt": hint} if hint else {}
+            result = _client(name).with_options(timeout=Timeout(25.0, connect=5.0), max_retries=1).audio.transcriptions.create(
+                model=model,
+                file=(filename, audio, base_type or "audio/webm"),
+                language="en",
+                temperature=0,
+                **extra,
+            )
+            return _clean_transcript(getattr(result, "text", "") or "", hint)
+        except Exception as exc:  # network or provider errors
+            last_error = exc
+            log.warning("Speech-to-text failed on %s: %s", name, exc)
+    raise VoiceError(f"Speech-to-text failed: {last_error}") from last_error
+
+
+_SARVAM_HTTP = None
+
+
+def _sarvam_http():
+    """One shared HTTP client for Sarvam: keeps the TLS connection open between questions."""
+    global _SARVAM_HTTP
+    if _SARVAM_HTTP is None:
+        _SARVAM_HTTP = httpx.Client(verify=_SSL_CONTEXT, timeout=30)
+    return _SARVAM_HTTP
+
+
+def _sarvam_http_reset():
+    global _SARVAM_HTTP
+    try:
+        if _SARVAM_HTTP is not None:
+            _SARVAM_HTTP.close()
+    except Exception:
+        pass
+    _SARVAM_HTTP = None
+
+
+def _sarvam_speech(text: str) -> bytes:
+    """Convert text to WAV audio bytes using Sarvam TTS (the paid main voice)."""
+    text = (text or "").strip()
+    if not text:
+        raise VoiceError("Text is empty.")
+    if len(text) > MAX_TTS_CHARS:
+        raise VoiceError(f"Text is too long for TTS (limit {MAX_TTS_CHARS} characters).")
+
+    api_key = _setting("SARVAM_API_KEY")
+    if not api_key:
+        raise VoiceError("SARVAM_API_KEY is not set in .env")
+
+    payload = {
+        "text": text,
+        "target_language_code": _setting("SARVAM_LANGUAGE", "en-IN"),
+        "speaker": _speaker_for(_setting("SARVAM_TTS_MODEL", "bulbul:v4-flash")),
+        "model": _setting("SARVAM_TTS_MODEL", "bulbul:v4-flash"),
+    }
+    headers = {"api-subscription-key": api_key, "Content-Type": "application/json"}
+    response = None
+    last_error: Exception | None = None
+    for attempt in range(1, TTS_ATTEMPTS + 1):
+        try:
+            response = _sarvam_http().post(SARVAM_TTS_URL, json=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            last_error = exc
+            response = None
+            _sarvam_http_reset()  # a stale connection: open a fresh one on the retry
+        else:
+            if response.status_code != 429 and response.status_code < 500:
+                break
+        if attempt < TTS_ATTEMPTS:
+            time.sleep(0.6 * attempt)
+    if response is None:
+        raise VoiceError(f"Text-to-speech request failed: {last_error}") from last_error
+    if response.status_code != 200:
+        raise VoiceError(f"Text-to-speech failed ({response.status_code}): {response.text[:300]}")
+
+    audios = response.json().get("audios") or []
+    if not audios:
+        raise VoiceError("Text-to-speech returned no audio.")
+    return _join_audio_chunks([base64.b64decode(a) for a in audios])
+
+
+# ---- gTTS fallback (used only when Sarvam fails)
+
+def _gtts_mp3(text: str) -> bytes:
+    try:
+        from gtts import gTTS
+    except ImportError as exc:
+        raise VoiceError("gTTS is not installed. Run: uv add gTTS miniaudio") from exc
+    try:
+        buffer = io.BytesIO()
+        gTTS(text=text, lang="en", tld=_setting("GTTS_TLD", "co.in") or "co.in").write_to_fp(buffer)
+        return buffer.getvalue()
+    except Exception as exc:  # gTTS has no stable error type: network, blocked or rate limited
+        raise VoiceError(f"gTTS failed: {exc}") from exc
+
+
+def _mp3_to_wav(mp3: bytes) -> bytes:
+    """The browser and the usage tracker expect WAV, so the MP3 from gTTS is converted."""
+    try:
+        import miniaudio
+    except ImportError as exc:
+        raise VoiceError("miniaudio is not installed. Run: uv add gTTS miniaudio") from exc
+    try:
+        decoded = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=24000)
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(24000)
+            wav.writeframes(decoded.samples.tobytes())
+        return out.getvalue()
+    except Exception as exc:
+        raise VoiceError(f"Could not convert the gTTS audio: {exc}") from exc
+
+
+def _gtts_speech(text: str) -> bytes:
+    return _mp3_to_wav(_gtts_mp3(text))
+
+
+def synthesize_speech_with_source(text: str) -> tuple[bytes, str]:
+    """Returns (wav bytes, "sarvam" or "gtts"). gTTS is tried only when Sarvam raised a VoiceError."""
+    try:
+        return _sarvam_speech(text), "sarvam"
+    except VoiceError as primary:
+        if _setting("TTS_FALLBACK", "gtts").strip().lower() != "gtts" or not (text or "").strip():
+            raise
+        log.warning("Sarvam text-to-speech failed (%s). Using gTTS for this line.", primary)
+        try:
+            return _gtts_speech(text.strip()), "gtts"
+        except VoiceError as fallback:
+            raise VoiceError(f"{primary}; fallback also failed: {fallback}") from fallback
+
+
+def synthesize_speech(text: str) -> bytes:
+    """Convert text to WAV audio bytes (Sarvam, with the gTTS fallback)."""
+    return synthesize_speech_with_source(text)[0]
+
+
+def _join_audio_chunks(chunks: list[bytes]) -> bytes:
+    """Sarvam splits longer text into several audio chunks. Joins them into one WAV (one header, all samples)."""
+    import io
+    import logging
+    import wave
+
+    if len(chunks) == 1:
+        return chunks[0]
+    logging.getLogger(__name__).info("Sarvam returned %d audio chunks; joining them", len(chunks))
+    try:
+        params, frames = None, []
+        for chunk in chunks:
+            with wave.open(io.BytesIO(chunk), "rb") as wav:
+                this = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate())
+                if params is None:
+                    params = this
+                elif this != params:
+                    raise ValueError("chunks have different audio formats")
+                frames.append(wav.readframes(wav.getnframes()))
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setnchannels(params[0])
+            wav.setsampwidth(params[1])
+            wav.setframerate(params[2])
+            wav.writeframes(b"".join(frames))
+        return out.getvalue()
+    except (wave.Error, EOFError, ValueError):
+        return b"".join(chunks)
